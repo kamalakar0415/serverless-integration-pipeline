@@ -1,0 +1,68 @@
+name: Release
+
+# Tag-based release: pushing a tag like v1.4.0 builds once, then promotes the
+# same artifact dev -> int -> test automatically. Prod waits for approval
+# (GitHub environment "prod" with required reviewers acts as the change gate).
+#
+# Setup (once): run terraform/ to create the OIDC deploy role, add its ARN as
+# the repository secret AWS_ROLE_ARN, and create the environments dev, int,
+# test and prod. Add required reviewers on prod.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check . && pytest -q && cfn-lint template.yaml
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - run: sam build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sam-build
+          path: .aws-sam/
+          include-hidden-files: true
+
+  deploy-dev:
+    needs: build
+    uses: ./.github/workflows/deploy-stage.yml
+    with:
+      stage: dev
+    secrets: inherit
+
+  deploy-int:
+    needs: deploy-dev
+    uses: ./.github/workflows/deploy-stage.yml
+    with:
+      stage: int
+    secrets: inherit
+
+  deploy-test:
+    needs: deploy-int
+    uses: ./.github/workflows/deploy-stage.yml
+    with:
+      stage: test
+    secrets: inherit
+
+  deploy-prod:
+    needs: deploy-test
+    uses: ./.github/workflows/deploy-stage.yml
+    with:
+      stage: prod
+    secrets: inherit
