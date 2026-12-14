@@ -1,0 +1,11 @@
+.aws-sam/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+samconfig.toml
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
