@@ -1,0 +1,145 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless vendor integration - EventBridge-scheduled Lambda sync with webhook error alerts
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, int, test, prod]
+  SyncSchedule:
+    Type: String
+    Default: rate(1 hour)
+  AlertWebhookUrl:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Slack/Teams webhook for 4xx/5xx alerts (optional)
+
+Conditions:
+  IsProd: !Equals [!Ref Stage, prod]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    CodeUri: src/
+    Timeout: 60
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        LOG_LEVEL: INFO
+
+Resources:
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  VendorSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub integration/${Stage}/vendor
+      Description: Vendor API URL and key (set the real values after first deploy)
+      SecretString: '{"url": "https://vendor.example.com/api/records", "api_key": "CHANGE_ME"}'
+
+  SyncDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  DealerSyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: sync_handler.lambda_handler
+      Environment:
+        Variables:
+          INTEGRATION_NAME: dealer-sync
+          SOURCE_BUCKET: !Ref SourceBucket
+          SOURCE_KEY: exports/dealers/latest.json
+          VENDOR_SECRET_ID: !Ref VendorSecret
+          ALERT_WEBHOOK_URL: !Ref AlertWebhookUrl
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref SourceBucket
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref VendorSecret
+      Events:
+        Schedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: !Ref SyncSchedule
+            State: !If [IsProd, ENABLED, DISABLED]
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+            DeadLetterConfig:
+              Arn: !GetAtt SyncDeadLetterQueue.Arn
+
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: health_handler.lambda_handler
+      Timeout: 5
+      MemorySize: 128
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            Path: /health
+            Method: GET
+
+  DealerSyncLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${DealerSyncFunction}
+      RetentionInDays: 30
+
+  DealerSyncErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub dealer-sync (${Stage}) failed to deliver records
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DealerSyncFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub Sync events landed in the dead-letter queue (${Stage})
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SyncDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the health API
+    Value: !Sub https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  SourceBucketName:
+    Value: !Ref SourceBucket
+  DealerSyncFunctionName:
+    Value: !Ref DealerSyncFunction
